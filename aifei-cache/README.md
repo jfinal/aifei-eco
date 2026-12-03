@@ -213,6 +213,12 @@ User user = cache.get(
 
 项目不提供缓存专用公共异常类型。Caffeine、Redis 连接、命令执行、Redis value 编解码器和 JDK 标准库运行时异常会按原始类型传播。
 
+### 撤权时使授权缓存失效
+
+在单实例应用中，可以把授权版本号放进缓存键，在调用带 Loader 的 `cache.get(...)` 前固定这个键。如果在撤权事务提交前推进版本，并发查询仍可能从数据库查到“允许”，把旧授权写进新键。
+
+在撤权事务中注册 `tx.onCommitSuccess(authorizationVersion::incrementAndGet)`，等最外层事务成功提交后再推进版本。此后的请求读取新键，撤权前已查到“允许”的请求即使稍后才回填，也只会写入旧键。如果事务回滚，版本保持不变。完整示例见[撤销角色权限后使授权缓存失效](../aifei-doc/README.md#撤销角色权限后使授权缓存失效)。
+
 ## Counter API
 
 ```java
