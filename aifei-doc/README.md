@@ -352,6 +352,48 @@ Aifei 没有 Model 概念，对于 Model 的支持完全由生成器实现。使
     User.deleteBy("age < ? and age > ?", 18, 25);
 ```
 
+## 事务提交成功回调
+
+在 `Db.transaction(tx -> { ... })` 的事务体内，用 `tx.onCommitSuccess(...)` 注册一个 `Runnable`，Aifei 会在事务成功提交后执行它。**当后续动作可以等到提交后再做，而且写入回滚时应该跳过，就适合用这个回调。**
+
+- **使缓存失效。** 修改商品名称时，注册 `tx.onCommitSuccess(() -> cache.remove("product", key))` 删除该商品的详情缓存。改名回滚时，原缓存仍然有效。
+- **唤醒后台任务。** 在事务中把任务记录和业务数据一起写入，再注册 `tx.onCommitSuccess(worker::wakeUp)` 唤醒定期扫描任务表的线程。即使错过这次唤醒，下次扫描也能找到已提交的任务。
+
+同一线程、同一 `DbConfig` 的嵌套事务会等到最外层事务成功提交后，才在当前线程执行回调。回滚或提交失败时，回调会被跳过。回调抛出的 `Exception` 只记日志，已提交的数据会保留，因此必须与业务写入一起成功或失败的操作应放在事务体内。
+
+### 撤销角色权限后使授权缓存失效
+
+假设运营角色可以导出报表。请求 A 没有命中缓存，从数据库查到“允许导出”，还没来得及写入缓存。此时管理员撤销了权限，事务提交后清空授权缓存。随后 A 把“允许”写回原来的键，下一次导出请求仍可能读到这个旧结果。
+
+下面用一个版本号让本实例的授权缓存一起失效。查询时先把版本号放进键里，撤权时在事务中注册推进版本的回调。示例使用 aifei-cache 的本地缓存，`hasActionPermission` 表示按账户和 Action 路径查库判断权限。
+
+```java
+private static final AtomicLong authorizationVersion = new AtomicLong();
+
+@Inject
+Cache cache;
+
+// 查库前固定键，查询结果也写回这个键
+boolean authorize(int accountId, String actionPath) {
+    String key = authorizationVersion.get() + ":" + accountId + ":" + actionPath;
+    return cache.get("authorization", key, Duration.ofMinutes(10),
+            () -> hasActionPermission(accountId, actionPath));
+}
+
+// 撤销角色的全部显式授权，提交成功后再推进版本
+int revokePermissions(int roleId) {
+    return Db.transaction(tx -> {
+        int count = Db.deleteBy("role_permission", "role_id", roleId);
+        tx.onCommitSuccess(authorizationVersion::incrementAndGet);
+        return count;
+    });
+}
+```
+
+例如，A 查库前固定的键是 `7:42:/report/export`。撤权提交成功、回调把版本推进到 8 后，新的导出请求会使用 `8:42:/report/export`。即使 A 这时才把“允许”写回版本 7，也不会影响新请求，旧条目会在写入 10 分钟后过期。如果在事务提交前就把版本推进到 8，并发请求就可能读到数据库中的旧授权，并把“允许”写进版本 8。
+
+示例中的 `AtomicLong` 由单个应用实例共享，所有会改变授权结果的写入都要在提交后推进同一版本。多实例部署时，需要让各实例都能看到版本变化。
+
 ## 查询
 
 ### 查询分类
